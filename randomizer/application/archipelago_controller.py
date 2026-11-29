@@ -262,6 +262,7 @@ class ArchipelagoController(ArchipelagoYamlController):
         """Maintain the complete set of gameplay-affecting UI controls."""
         excluded = set(self._widget_descendants(self.appearance_frame))
         excluded.add(self.appearance_frame)
+        excluded.update(self.advanced_filter_widgets)
         # Starting a Shop run is gameplay, not a mutable generation setting.
         excluded.add(getattr(self, 'shop_setup_start_button', None))
         # Opening connection setup does not change gameplay settings.
@@ -1137,7 +1138,7 @@ class ArchipelagoController(ArchipelagoYamlController):
         self.state = deepcopy(snapshot)
         for key in (
             'mission_failure_stacks', 'mission_assistance_units',
-            'enemy_reward_applications',
+            'enemy_reward_applications', 'grid_mission_times',
         ):
             if key in previous_state:
                 self.state[key] = deepcopy(previous_state[key])
