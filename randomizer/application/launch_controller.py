@@ -1,5 +1,9 @@
 """Mission file preparation, game process control, and log watching."""
 
+import configparser
+from pathlib import Path
+import shlex
+
 from ._dependencies import (
     ARSENAL_MODE,
     BUFF_TARGETS,
@@ -94,11 +98,31 @@ def windows_syringe_command_line(argv):
     Passing a list to Windows Popen loses these mandatory quotes whenever the
     host path has no whitespace. Keep argv structured until this final boundary.
     """
-    return ' '.join((
+    if len(argv) < 2:
+        return subprocess.list2cmdline(argv)
+
+    if 'syringe' not in argv[0].lower():
+        return subprocess.list2cmdline(argv)
+
+    tail_parts = []
+    for arg in argv[2:]:
+        # Preserve raw --args="..." without escaping internal quotes into \"
+        if arg.startswith('--args="') and arg.endswith('"'):
+            tail_parts.append(arg)
+        elif arg.startswith('--args='):
+            val = arg[7:].strip('"')
+            tail_parts.append(f'--args="{val}"')
+        else:
+            tail_parts.append(subprocess.list2cmdline([arg]))
+
+    tail = ' '.join(tail_parts)
+    parts = [
         subprocess.list2cmdline(argv[:1]),
         quote_windows_argument(argv[1]),
-        subprocess.list2cmdline(argv[2:]),
-    )).rstrip()
+    ]
+    if tail:
+        parts.append(tail)
+    return ' '.join(parts).rstrip()
 
 
 class LaunchController:
@@ -241,9 +265,6 @@ class LaunchController:
                     rules.setdefault(unit_id, {}).update(values)
 
             if mission_code in MISSIONS_WITH_ALL_CONYARD_DEFENSE_ACCESS:
-                # Juggernaut eventually hands the player an SMCV. Chaos may
-                # share earned defenses across all Yards. Standard must keep
-                # each mapped faction defense behind physical captured tech.
                 earned_defense_rewards = [
                     reward
                     for reward in self.launch_rewards_for_mission(mission_code)
@@ -338,10 +359,6 @@ class LaunchController:
             for section, values in starter_defense_rules.items():
                 rules.setdefault(section, {}).update(values)
             rules = merge_required_rules(rules)
-            # Mission exceptions may add factories or remove limits, but they
-            # must not narrow Chaos back to one faction's production. Reapply
-            # every Chaos access family after those overrides. Standard never
-            # enters this path and retains exact captured-faction gates.
             authored_mcv_ids = {
                 str(unit_id).upper()
                 for unit_id in MISSION_ORIGINAL_MCV_ACCESS_IDS.get(
@@ -356,18 +373,11 @@ class LaunchController:
                 starter_defense_rules,
             ):
                 for section, values in chaos_rules.items():
-                    # Final-mission Action 106 timing remains authoritative.
-                    # Its reviewed native MCV access must not be replaced by
-                    # an already-owned Chaos reward at mission start.
                     if str(section).upper() in authored_mcv_ids:
                         continue
                     rules.setdefault(section, {}).update(values)
             return rules
-        # Earned access is identity-exact. An unlocked peer must never expose
-        # another member of its role group merely because that faction's
-        # factory is present (for example Sniper -> Desolator in SHBD or
-        # Abrams -> Scavenger in EDIVER). Standard tier-one starters remain
-        # abstract role selections and are resolved separately below.
+
         translate_equivalents = False
         earned_access_ids = (
             self.active_unlocked_reward_tech_ids()
@@ -561,10 +571,6 @@ class LaunchController:
                 if section_upper not in SCRIPTED_TECH_LOCK_EXCLUSIONS:
                     values['TechLevel'] = LOCKED_TECH_LEVEL
 
-            # Prepare ownership and basic production metadata for every access
-            # item. BuildLimit keeps unearned tech out of player production
-            # without preventing campaign scripts from spawning those units.
-            # Earned access removes the limit on the next mission launch.
             for reward in REWARD_POOL:
                 if reward.get('kind') == 'buff':
                     continue
@@ -601,9 +607,6 @@ class LaunchController:
                     ):
                         continue
                     section_rules = rule_sections.setdefault(section, {})
-                    # Remove launcher-injected safety locks before applying an
-                    # earned access reward. If the reward carries its own
-                    # prerequisite override it is restored by the update.
                     section_rules.pop('BuildLimit', None)
                     section_rules.pop('PrerequisiteOverride', None)
                     section_rules.update(values)
@@ -643,9 +646,6 @@ class LaunchController:
             written = []
             skipped = []
             for path in (OPTIONS_INI, YR_OPTIONS_INI):
-                # Do not create option files that the installation does not
-                # already use. Mental Omega normally provides RA2MO.ini;
-                # RA2MD.INI is optional and was previously created needlessly.
                 if not path.exists():
                     continue
                 if path.exists() and path.stat().st_size > MAX_OPTION_INI_BYTES:
@@ -773,14 +773,100 @@ class LaunchController:
             self.append_log('Prepared temporary challenge/co-op artwork for '
                             f'{len(aliases)} definitions.')
 
+    def read_client_definitions(self):
+        """Read launcher, executable and extra CLI arguments from Resources/ClientDefinitions.ini."""
+        for name in ('ClientDefinitions.ini', 'Client definitions.ini'):
+            ini_path = GAME_ROOT / 'Resources' / name
+            if ini_path.is_file():
+                break
+        else:
+            return None, None, None
+
+        parser = configparser.ConfigParser(strict=False, interpolation=None)
+        try:
+            parser.read(ini_path, encoding='utf-8')
+        except UnicodeDecodeError:
+            try:
+                parser.read(ini_path, encoding='cp1252')
+            except Exception:
+                return None, None, None
+        except Exception:
+            return None, None, None
+
+        section = next((s for s in parser.sections() if s.lower() == 'settings'), None)
+        if not section:
+            return None, None, None
+
+        launcher = None
+        for key in ('GameLauncherExecutableName', 'GameLauncher'):
+            if parser.has_option(section, key):
+                val = parser.get(section, key).strip().strip('"')
+                if val:
+                    launcher = val
+                break
+
+        executable = None
+        for key in ('GameExecutableNames', 'GameExecutable'):
+            if parser.has_option(section, key):
+                val = parser.get(section, key).strip().strip('"')
+                if val:
+                    executable = val.split(',')[0].strip().strip('"')
+                break
+
+        extra_params = None
+        for key in ('ExtraCommandLineParams', 'CLIArguments', 'CommandLineArguments'):
+            if parser.has_option(section, key):
+                extra_params = parser.get(section, key).strip()
+                break
+
+        return launcher, executable, extra_params
+
     def build_command(self):
-        command = [
-            str(GAME_LAUNCHER_EXE),
-            GAME_EXE.name,
-            '--args=-SPAWN -CD -SPEEDCONTROL -LOG -Inheritance',
-        ]
+        launcher, executable, extra_params = self.read_client_definitions()
+
+        if not executable and not launcher:
+            command = [
+                str(GAME_LAUNCHER_EXE),
+                GAME_EXE.name,
+                '-SPAWN',
+                '-CD',
+                '-SPEEDCONTROL',
+                '-LOG',
+            ]
+        else:
+            extra_tokens = shlex.split(extra_params, posix=False) if extra_params else []
+
+            # Adapt new SyringeEx layout:
+            # GameExecutableNames=Syringe.exe and ExtraCommandLineParams=gamemd.exe --args="..."
+            if (
+                not launcher
+                and executable
+                and 'syringe' in executable.lower()
+                and extra_tokens
+                and extra_tokens[0].strip('"').lower().endswith('.exe')
+            ):
+                launcher = executable
+                executable = extra_tokens.pop(0).strip('"')
+
+            command = []
+            if launcher:
+                command.append(launcher)
+            if executable:
+                command.append(executable)
+            else:
+                command.append(GAME_EXE.name)
+
+            raw_text = (extra_params or '').upper()
+            has_spawn = '-SPAWN' in raw_text
+
+            if not has_spawn and not any('--args' in tok.lower() for tok in extra_tokens):
+                command.append('-SPAWN')
+
+            command.extend(extra_tokens)
+
         if sys.platform == 'win32':
             return command
+
         wine = shutil.which('wine')
         if not wine:
             raise FileNotFoundError(
@@ -793,8 +879,14 @@ class LaunchController:
             )
         environment = os.environ.copy()
         environment['WINEDEBUG'] = '-all'
+
+        target_index = 1 if len(command) > 1 else 0
+        target_exe_path = GAME_ROOT / command[target_index]
+        if not target_exe_path.exists():
+            target_exe_path = GAME_EXE
+
         resolved_path = subprocess.run(
-            [winepath, '-w', str(GAME_EXE)],
+            [winepath, '-w', str(target_exe_path)],
             cwd=GAME_ROOT,
             env=environment,
             capture_output=True,
@@ -803,7 +895,7 @@ class LaunchController:
         ).stdout.strip()
         if not resolved_path:
             raise RuntimeError('Wine could not resolve the Mental Omega executable.')
-        command[1] = resolved_path
+        command[target_index] = resolved_path
         return [wine, *command]
 
     def process_hook_log_text(self, text):
@@ -820,11 +912,6 @@ class LaunchController:
         code = self.active_hook['mission_code']
         markers = self.active_hook.get('markers', {})
         seen = self.active_hook.setdefault('seen', set())
-        # A normal game startup emits more than one Init_Clear message before
-        # the scenario becomes interactive. Only an Init_Clear that occurs
-        # after Capture_Mouse marks a genuine in-game restart. Process the log
-        # in order so startup messages in the same polling chunk are not
-        # mistaken for failed attempts.
         for line in text.splitlines():
             for marker, check_id in markers.items():
                 if check_id == 'defeat' and f"Creating a new team named '{marker}'." not in line:
@@ -863,7 +950,6 @@ class LaunchController:
                     code,
                     check_id,
                     'In-game hook',
-                    started_at=(self.active_mission_attempt or {}).get('started_at'),
                 )
                 if check_id == 'victory':
                     self.active_hook.pop('restart_detected_at', None)
@@ -874,10 +960,6 @@ class LaunchController:
                 if self.active_hook.get('scenario_ready'):
                     self.active_hook['scenario_ready'] = False
                     if not self.is_mission_complete(code):
-                        # The engine may print Init_Clear before the victory
-                        # marker TeamType name during mission teardown. Give
-                        # that marker two watcher polls to arrive before an
-                        # actual restart is recorded as a failed attempt.
                         self.active_hook.setdefault(
                             'restart_detected_at',
                             time.monotonic(),
@@ -901,7 +983,7 @@ class LaunchController:
             return False
         self.active_hook.pop('restart_detected_at', None)
         if self.shop_launch_active():
-            return False  # Init_Clear also occurs during crashes and teardown.
+            return False
         return self.record_failed_mission_attempt(
             code,
             'In-game mission restart detected',
@@ -923,8 +1005,6 @@ class LaunchController:
         )
 
     def close_game_after_victory(self, process, hook):
-        # Do not close a later mission if the player managed to launch another
-        # game during the short victory delay.
         if self.active_game_process is not process or self.active_hook is not hook:
             return
         if process.poll() is not None:
@@ -953,8 +1033,6 @@ class LaunchController:
             self.append_log('Closed the spawned game after victory.')
             return
 
-        # taskkill should close Syringe and gamemd as one tree. Keep a direct
-        # process fallback for unusual Windows environments where it is absent.
         try:
             process.terminate()
             self.append_log('Closed the game launcher process after victory.')
@@ -969,10 +1047,6 @@ class LaunchController:
                 offset = self.active_hook.get('offset', 0)
                 if size < offset:
                     offset = 0
-                    # A truncated/recreated debug log starts a new startup
-                    # sequence. Do not carry an earlier Capture_Mouse state
-                    # across that boundary or the first Init_Clear in the new
-                    # file is misclassified as an in-game restart.
                     self.active_hook['scenario_ready'] = False
                     self.active_hook.pop('log_tail', None)
                 with DEBUG_LOG.open('r', encoding='utf-8', errors='ignore') as handle:
@@ -1020,7 +1094,6 @@ class LaunchController:
         if attempt_code and not self.is_mission_complete(attempt_code):
             if not self.shop_launch_active():
                 self.record_failed_mission_attempt(attempt_code, 'Mission closed without victory')
-            # Shop cleanup below releases an unresolved attempt without a loss.
         self.active_hook = None
         self.active_game_process = None
         self.refresh_game_speed_controls()
@@ -1036,7 +1109,16 @@ class LaunchController:
             self.destroy()
 
     def launch_mission_async(self, mission, extra_rules=None, launch_note=''):
-        missing = [path for path in (GAME_LAUNCHER_EXE, GAME_EXE) if not path.exists()]
+        launcher, executable, _ = self.read_client_definitions()
+        execs_to_check = []
+        if launcher:
+            execs_to_check.append(GAME_ROOT / launcher)
+        if executable:
+            execs_to_check.append(GAME_ROOT / executable)
+        if not execs_to_check:
+            execs_to_check = [GAME_LAUNCHER_EXE, GAME_EXE]
+
+        missing = [path for path in execs_to_check if not path.exists()]
         if missing:
             self.append_log('Missing launch executable(s): ' + ', '.join(str(path) for path in missing), error=True)
             return
@@ -1072,12 +1154,11 @@ class LaunchController:
             self.queue_busy_progress('Resolving game launcher…')
             command = self.build_command()
             self.queue_busy_progress('Starting game process…')
-            started_at = time.monotonic()
             process, command_text = self.spawn_game_process(command)
-            return hook, process, command_text, started_at
+            return hook, process, command_text
 
         def finish_launch(result):
-            hook, process, command_text, started_at = result
+            hook, process, command_text = result
             try:
                 self.start_mission_process(
                     mission,
@@ -1087,7 +1168,6 @@ class LaunchController:
                     launch_note,
                     launched_process=process,
                     command_text=command_text,
-                    started_at=started_at,
                 )
             finally:
                 if ap_snapshot_active:
@@ -1153,9 +1233,6 @@ class LaunchController:
         )
         try:
             progress('Preparing mission rules and map…')
-            # Remove stale runtime overlays before generating this mission.
-            # Rewards remain map-local; animation preload rules, when needed,
-            # contain complete installed rules plus early type registrations.
             self.disable_generated_rules_for_client()
             self.cleanup_generated_root_maps()
             claim_runtime_asset_lease()
@@ -1226,10 +1303,6 @@ class LaunchController:
                             error_type=exc.__class__.__name__,
                             error=str(exc),
                         )
-                        # Asset deployment may have failed after partially
-                        # staging the mutation rules. Clear only launcher-owned
-                        # files, then retry without the private Nanofiber
-                        # aliases. Tempest aliases remain required.
                         self.disable_generated_rules_for_client()
                         claim_runtime_asset_lease()
                         try:
@@ -1332,15 +1405,14 @@ class LaunchController:
         launch_note='',
         launched_process=None,
         command_text=None,
-        started_at=None,
     ):
         scenario = mission['scenario']
         try:
             process = launched_process
             if process is None:
-                command = self.build_command()
-                started_at = time.monotonic()
-                process, command_text = self.spawn_game_process(command)
+                process, command_text = self.spawn_game_process(
+                    self.build_command()
+                )
             if (
                 self.state
                 and not getattr(self, 'shop_launch_active', lambda: False)()
@@ -1391,7 +1463,6 @@ class LaunchController:
             self.active_mission_attempt = {
                 'mission_code': mission.get('code'),
                 'scenario': scenario,
-                'started_at': started_at,
             }
             self.after(HOOK_POLL_MS, self.poll_hook_log)
         except Exception as exc:
